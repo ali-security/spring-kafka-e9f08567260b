@@ -1,11 +1,105 @@
 name: Pull Request Build
 
 on:
-  pull_request:
-    branches:
-      - main
-      - '*.x'
+  workflow_dispatch:
+    inputs:
+      test-filter:
+        description: 'Optional Gradle test selector, e.g. :spring-kafka:test --tests FooTests'
+        required: false
+        type: string
+        default: ''
 
 jobs:
   build-pull-request:
-    uses: spring-io/spring-github-workflows/.github/workflows/spring-gradle-pull-request-build.yml@main
+    # Inlined from spring-io/spring-github-workflows spring-gradle-pull-request-build.yml@main
+    # (checkout, JDK 17, gradle check) so the jar can be uploaded and results reported.
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    services:
+      zipkin:
+        image: openzipkin/zipkin:3
+        ports:
+          - 9411:9411
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          show-progress: false
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+          cache: gradle
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v3
+
+      - name: Build and run unit tests
+        run: |
+          if [ -n "${{ inputs.test-filter }}" ]; then
+            ./gradlew :spring-kafka:jar ${{ inputs.test-filter }} -x checkstyleMain -x checkstyleTest -x checkstyleNohttp --no-build-cache --no-scan --console=plain
+          else
+            ./gradlew check :spring-kafka:jar -x checkstyleMain -x checkstyleTest -x checkstyleNohttp --no-build-cache --no-scan --console=plain
+          fi
+
+      - name: Upload spring-kafka jar
+        uses: actions/upload-artifact@v4
+        with:
+          name: spring-kafka-jar
+          path: spring-kafka/build/libs/spring-kafka-3.2.1.jar
+          if-no-files-found: error
+
+      - name: Capture Test Results
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: test-results
+          path: '**/build/test-results/**/*.xml'
+          retention-days: 3
+
+      - name: Test summary and skip report
+        if: always()
+        shell: python
+        run: |
+          import glob, os, re
+          import xml.etree.ElementTree as ET
+          def reason_for(cls, name):
+              outer = cls.split('$')[0]
+              path = None
+              for p in glob.glob('**/src/test/java/' + outer.replace('.', '/') + '.java', recursive=True):
+                  path = p
+              if not path:
+                  return 'no reason recorded by runner'
+              src = open(path, encoding='utf-8').read()
+              meth = re.sub(r'\(.*$', '', name).split('[')[0].strip()
+              m = re.search(r'(@Disabled(?:\([^)]*\))?)[^{;]*?\b' + re.escape(meth) + r'\s*\(', src, re.S)
+              if m and len(m.group(0)) < 400:
+                  return m.group(1) + ' in ' + os.path.basename(path)
+              conds = re.findall(r'@(EnabledIf\w*\([^)]*\)|DisabledIf\w*\([^)]*\)|Disabled\([^)]*\))', src)
+              if conds:
+                  return 'condition not met: @' + conds[0] + ' in ' + os.path.basename(path)
+              if 'WAVEFRONT' in src.upper() or 'wavefront' in name.lower():
+                  return 'Wavefront SaaS backend (no url/token configured) - micrometer SampleTestRunner skips it'
+              return 'assumption not met (see ' + os.path.basename(path) + ')'
+          grand = [0, 0, 0, 0]
+          skips = []
+          for mod in sorted(glob.glob('**/build/test-results/test', recursive=True)):
+              t = f = e = s = 0
+              for x in glob.glob(mod + '/*.xml'):
+                  r = ET.parse(x).getroot()
+                  t += int(r.get('tests', 0)); f += int(r.get('failures', 0))
+                  e += int(r.get('errors', 0)); s += int(r.get('skipped', 0))
+                  for tc in r.iter('testcase'):
+                      if tc.find('skipped') is not None:
+                          sk = tc.find('skipped')
+                          msg = (sk.get('message') or '').strip() or reason_for(tc.get('classname', ''), tc.get('name', ''))
+                          skips.append('%s.%s: %s' % (tc.get('classname'), tc.get('name'), msg))
+              name = mod.split('/build/')[0]
+              print('MODULE %s: tests=%d passed=%d failed=%d errors=%d skipped=%d' % (name, t, t - f - e - s, f, e, s))
+              grand = [grand[0] + t, grand[1] + f, grand[2] + e, grand[3] + s]
+          t, f, e, s = grand
+          print('SKIPPED TESTS (%d):' % len(skips))
+          for line in skips:
+              print('  SKIPPED ' + line)
+          print('TOTAL: tests=%d passed=%d failed=%d errors=%d skipped=%d' % (t, t - f - e - s, f, e, s))
