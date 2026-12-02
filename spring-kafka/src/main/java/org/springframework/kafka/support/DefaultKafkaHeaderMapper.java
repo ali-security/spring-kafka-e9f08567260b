@@ -80,9 +80,10 @@ public class DefaultKafkaHeaderMapper extends AbstractKafkaHeaderMapper {
 	 * {@code InetAddress.getByName()}, which performs a DNS lookup, deserializing a
 	 * {@code java.lang.Class} loads (and, depending on the Jackson version, initializes)
 	 * the class named by the header value, which is not itself subject to the trusted
-	 * packages check, and deserializing a
+	 * packages check, deserializing a
 	 * {@code org.springframework.util.ResizableByteArrayOutputStream} from a number
-	 * allocates a buffer of that size.
+	 * allocates a buffer of that size, and constructing a {@code java.util.Timer}
+	 * starts a new thread.
 	 * Such headers are returned to the application as a {@link NonTrustedHeaderType}.
 	 */
 	private static final Set<String> UNTRUSTED_TYPES = Set.of(
@@ -91,9 +92,17 @@ public class DefaultKafkaHeaderMapper extends AbstractKafkaHeaderMapper {
 					"java.net.Inet4Address",
 					"java.net.Inet6Address",
 					"java.net.InetSocketAddress",
+					"java.util.Timer",
 					"org.springframework.util.ConcurrentReferenceHashMap",
 					"org.springframework.util.ResizableByteArrayOutputStream"
 			);
+
+	/**
+	 * The maximum number of array dimensions in a trusted header type; the JVM does not
+	 * allow more than 255. Resolving a type with more dimensions than this is rejected
+	 * because it can exhaust the stack of the consumer thread.
+	 */
+	private static final int MAX_ARRAY_DIMENSIONS = 255;
 
 	private static final List<String> DEFAULT_TO_STRING_CLASSES = List.of(
 					"org.springframework.util.MimeType",
@@ -273,6 +282,13 @@ public class DefaultKafkaHeaderMapper extends AbstractKafkaHeaderMapper {
 	 * {@code org.springframework.util.ResizableByteArrayOutputStream}). Such headers, and
 	 * arrays of them, are always returned as a {@link NonTrustedHeaderType}.
 	 * <p>
+	 * {@code java.util.Timer}, whose construction starts a new thread, is never trusted
+	 * either; such headers, and arrays of them, are always returned as a
+	 * {@link NonTrustedHeaderType}.
+	 * <p>
+	 * Array types with more than 255 dimensions, the limit of the JVM, are never trusted
+	 * and are returned the same way.
+	 * <p>
 	 * Similarly, {@code java.lang.Class} is never trusted, even if {@code java.lang} or
 	 * {@code "*"} is trusted, because its header value names another class, which would
 	 * otherwise be loaded without being subject to the trusted packages check.
@@ -443,6 +459,9 @@ public class DefaultKafkaHeaderMapper extends AbstractKafkaHeaderMapper {
 		if (requestedType.equals(NonTrustedHeaderType.class.getName())) {
 			return true;
 		}
+		if (arrayDimensionsExceedLimit(requestedType)) {
+			return false;
+		}
 		if (UNTRUSTED_TYPES.contains(componentTypeName(requestedType))) {
 			return false;
 		}
@@ -462,6 +481,39 @@ public class DefaultKafkaHeaderMapper extends AbstractKafkaHeaderMapper {
 				}
 			}
 			return false;
+		}
+		return true;
+	}
+
+	/**
+	 * Determine whether the provided type name has more than
+	 * {@link #MAX_ARRAY_DIMENSIONS} array dimensions, counting every array notation that
+	 * {@link ClassUtils#forName(String, ClassLoader)} resolves recursively (the same
+	 * notations {@link #componentTypeName(String)} unwraps). The scan is linear in the
+	 * length of the type name and stops as soon as the limit is exceeded.
+	 * @param typeName the type name.
+	 * @return true if the type has too many array dimensions.
+	 */
+	private static boolean arrayDimensionsExceedLimit(String typeName) {
+		int start = 0;
+		int end = typeName.length();
+		int dimensions = 0;
+		while (dimensions <= MAX_ARRAY_DIMENSIONS) {
+			if (end - start >= 2 && typeName.charAt(end - 2) == '[' && typeName.charAt(end - 1) == ']') {
+				end -= 2;
+			}
+			else if (end - start >= 3 && typeName.charAt(start) == '[' && typeName.charAt(start + 1) == 'L'
+					&& typeName.charAt(end - 1) == ';') {
+				start += 2;
+				end--;
+			}
+			else if (end - start >= 1 && typeName.charAt(start) == '[') {
+				start++;
+			}
+			else {
+				return false;
+			}
+			dimensions++;
 		}
 		return true;
 	}
