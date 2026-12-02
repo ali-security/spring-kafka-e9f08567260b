@@ -35,6 +35,8 @@ import org.apache.kafka.common.header.internals.RecordHeader;
 import org.apache.kafka.common.header.internals.RecordHeaders;
 import org.assertj.core.api.InstanceOfAssertFactories;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import org.springframework.core.log.LogAccessor;
 import org.springframework.kafka.support.DefaultKafkaHeaderMapper.NonTrustedHeaderType;
@@ -414,6 +416,131 @@ public class DefaultKafkaHeaderMapperTests {
 		headers = new HashMap<>();
 		mapper.toHeaders(recordHeaders, headers);
 		assertThat(headers.get("unit")).isEqualTo(TimeUnit.SECONDS);
+	}
+
+	@ParameterizedTest
+	@ValueSource(strings = { "java.net.InetAddress", "java.net.Inet4Address", "java.net.Inet6Address",
+			"java.net.InetSocketAddress" })
+	void networkSideEffectTypesAreNeverTrusted(String type) {
+		DefaultKafkaHeaderMapper mapper = new DefaultKafkaHeaderMapper();
+		Map<String, Object> headers = new HashMap<>();
+		mapper.toHeaders(inboundHeaders(type), headers);
+		assertThat(headers.get("host")).isInstanceOf(NonTrustedHeaderType.class);
+		assertThat(((NonTrustedHeaderType) headers.get("host")).getUntrustedType()).isEqualTo(type);
+	}
+
+	@Test
+	void networkSideEffectTypesNotTrustedEvenWithWildcard() {
+		DefaultKafkaHeaderMapper mapper = new DefaultKafkaHeaderMapper();
+		mapper.addTrustedPackages("*");
+		Map<String, Object> headers = new HashMap<>();
+		mapper.toHeaders(inboundHeaders("java.net.InetAddress"), headers);
+		assertThat(headers.get("host")).isInstanceOf(NonTrustedHeaderType.class);
+	}
+
+	@ParameterizedTest
+	@ValueSource(strings = { "[Ljava.net.InetAddress;", "[Ljava.net.Inet4Address;", "[Ljava.net.Inet6Address;",
+			"[Ljava.net.InetSocketAddress;", "[[Ljava.net.InetAddress;", "[[Ljava.net.Inet4Address;",
+			"[[[Ljava.net.InetAddress;" })
+	void networkSideEffectArrayTypesAreNeverTrusted(String type) {
+		for (boolean wildcard : new boolean[] { false, true }) {
+			DefaultKafkaHeaderMapper mapper = new DefaultKafkaHeaderMapper();
+			if (wildcard) {
+				mapper.addTrustedPackages("*");
+			}
+			RecordHeaders recordHeaders = new RecordHeaders();
+			recordHeaders.add(new RecordHeader(DefaultKafkaHeaderMapper.JSON_TYPES,
+					("{\"host\":\"" + type + "\"}").getBytes(StandardCharsets.UTF_8)));
+			recordHeaders.add(new RecordHeader("host", "[\"spring.kafka.invalid\"]".getBytes(StandardCharsets.UTF_8)));
+			Map<String, Object> headers = new HashMap<>();
+			mapper.toHeaders(recordHeaders, headers);
+			assertThat(headers.get("host")).as(type).isInstanceOf(NonTrustedHeaderType.class);
+		}
+	}
+
+	@ParameterizedTest
+	@ValueSource(strings = { "java.net.InetAddress[]", "java.net.InetAddress[][]", "java.net.Inet4Address[]",
+			"java.net.Inet6Address[]", "java.net.InetSocketAddress[]", "[java.net.InetAddress",
+			"[Ljava.net.InetAddress[];", "[L[Ljava.net.InetAddress;;" })
+	void networkSideEffectSourceStyleArrayTypesAreNeverTrusted(String type) {
+		for (boolean wildcard : new boolean[] { false, true }) {
+			DefaultKafkaHeaderMapper mapper = new DefaultKafkaHeaderMapper();
+			if (wildcard) {
+				mapper.addTrustedPackages("*");
+			}
+			RecordHeaders recordHeaders = new RecordHeaders();
+			recordHeaders.add(new RecordHeader(DefaultKafkaHeaderMapper.JSON_TYPES,
+					("{\"host\":\"" + type + "\"}").getBytes(StandardCharsets.UTF_8)));
+			recordHeaders.add(new RecordHeader("host", "[\"spring.kafka.invalid\"]".getBytes(StandardCharsets.UTF_8)));
+			Map<String, Object> headers = new HashMap<>();
+			mapper.toHeaders(recordHeaders, headers);
+			assertThat(headers.get("host")).as(type).isInstanceOf(NonTrustedHeaderType.class);
+			assertThat(((NonTrustedHeaderType) headers.get("host")).getUntrustedType()).isEqualTo(type);
+		}
+	}
+
+	@Test
+	void realInetAddressArrayTypeIsNeverTrusted() {
+		DefaultKafkaHeaderMapper mapper = new DefaultKafkaHeaderMapper();
+		String type = java.net.InetAddress[].class.getName();
+		assertThat(type).isEqualTo("[Ljava.net.InetAddress;");
+		RecordHeaders recordHeaders = new RecordHeaders();
+		recordHeaders.add(new RecordHeader(DefaultKafkaHeaderMapper.JSON_TYPES,
+				("{\"host\":\"" + type + "\"}").getBytes(StandardCharsets.UTF_8)));
+		recordHeaders.add(new RecordHeader("host", "[\"spring.kafka.invalid\"]".getBytes(StandardCharsets.UTF_8)));
+		Map<String, Object> headers = new HashMap<>();
+		mapper.toHeaders(recordHeaders, headers);
+		assertThat(headers.get("host")).isInstanceOf(NonTrustedHeaderType.class);
+		assertThat(((NonTrustedHeaderType) headers.get("host")).getUntrustedType()).isEqualTo(type);
+	}
+
+	@ParameterizedTest
+	@ValueSource(strings = { "[Ljava.lang.String;", "[Ljava.net.URI;" })
+	void benignArraysAreTrusted(String type) {
+		DefaultKafkaHeaderMapper mapper = new DefaultKafkaHeaderMapper();
+		RecordHeaders recordHeaders = new RecordHeaders();
+		recordHeaders.add(new RecordHeader(DefaultKafkaHeaderMapper.JSON_TYPES,
+				("{\"h\":\"" + type + "\"}").getBytes(StandardCharsets.UTF_8)));
+		recordHeaders.add(new RecordHeader("h", "[\"https://example.com\"]".getBytes(StandardCharsets.UTF_8)));
+		Map<String, Object> headers = new HashMap<>();
+		mapper.toHeaders(recordHeaders, headers);
+		assertThat(headers.get("h")).isNotInstanceOf(NonTrustedHeaderType.class);
+	}
+
+	@Test
+	void trustedTypeArraysAreTrusted() {
+		DefaultKafkaHeaderMapper mapper = new DefaultKafkaHeaderMapper();
+		RecordHeaders recordHeaders = new RecordHeaders();
+		recordHeaders.add(new RecordHeader(DefaultKafkaHeaderMapper.JSON_TYPES,
+				"{\"uris\":\"[Ljava.net.URI;\"}".getBytes(StandardCharsets.UTF_8)));
+		recordHeaders.add(new RecordHeader("uris", "[\"https://example.com\"]".getBytes(StandardCharsets.UTF_8)));
+		Map<String, Object> headers = new HashMap<>();
+		mapper.toHeaders(recordHeaders, headers);
+		assertThat(headers.get("uris")).isInstanceOf(URI[].class);
+		assertThat(((URI[]) headers.get("uris"))[0]).isEqualTo(URI.create("https://example.com"));
+	}
+
+	@Test
+	void propagatedNetworkSideEffectTypeIsNeverDeserialized() {
+		DefaultKafkaHeaderMapper mapper = new DefaultKafkaHeaderMapper();
+		mapper.addTrustedPackages("*");
+		NonTrustedHeaderType upstream = new NonTrustedHeaderType("\"127.0.0.1\"".getBytes(StandardCharsets.UTF_8),
+				"java.net.InetAddress");
+		RecordHeaders recordHeaders = new RecordHeaders();
+		mapper.fromHeaders(new MessageHeaders(Collections.singletonMap("host", upstream)), recordHeaders);
+		Map<String, Object> headers = new HashMap<>();
+		mapper.toHeaders(recordHeaders, headers);
+		assertThat(headers.get("host")).isInstanceOf(NonTrustedHeaderType.class);
+		assertThat(((NonTrustedHeaderType) headers.get("host")).getUntrustedType())
+				.isEqualTo("java.net.InetAddress");
+	}
+
+	private static RecordHeaders inboundHeaders(String type) {
+		RecordHeaders recordHeaders = new RecordHeaders();
+		recordHeaders.add(new RecordHeader(DefaultKafkaHeaderMapper.JSON_TYPES,
+				("{\"host\":\"" + type + "\"}").getBytes(StandardCharsets.UTF_8)));
+		recordHeaders.add(new RecordHeader("host", "\"spring.kafka.invalid\"".getBytes(StandardCharsets.UTF_8)));
+		return recordHeaders;
 	}
 
 	public static final class Foo {
